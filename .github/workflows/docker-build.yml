@@ -1,28 +1,15 @@
 name: Build and Push Docker Images
 
-# Automated multi-architecture builds for botiverse/raft-source.
-#
-# The upstream repository ships production Dockerfiles under packages/*/,
-# but publishes no public image workflow (its own CI builds images via
-# private scripts). This workflow checks upstream daily, and only when that
-# commit has not been built yet, builds and pushes:
-#
-#   raft-server        <- packages/server/Dockerfile
-#   raft-web           <- packages/web/Dockerfile
-#   raft-trace-upload  <- packages/trace-upload-worker/Dockerfile
-#
-# to Docker Hub and GHCR as linux/amd64 + linux/arm64. Images also carry the
-# upstream release version as a tag (e.g. v1.21.2 and v1.21.2-source.1), since
-# the release mirror tags each release commit.
+# Automated linux/amd64 GHCR builds for botiverse/raft-source (server + web).
+# Pushes to ghcr.io/snipersteve/raft-server and ghcr.io/snipersteve/raft-web.
 
 on:
   schedule:
-    # Daily at 00:00 UTC — build only when upstream has new commits.
     - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       push_image:
-        description: 'Push images to registries'
+        description: 'Push images to GHCR'
         required: false
         default: true
         type: boolean
@@ -40,8 +27,7 @@ on:
 env:
   SOURCE_REPO: botiverse/raft-source
   SOURCE_BRANCH: main
-  # GHCR package names checked by the change detector and pushed by the build matrix.
-  IMAGES: 'raft-server raft-web raft-trace-upload'
+  IMAGES: 'raft-server raft-web'
 
 permissions:
   contents: read
@@ -60,12 +46,10 @@ jobs:
       upstream_version: ${{ steps.check.outputs.upstream_version }}
     steps:
       - name: Checkout source repository (${{ env.SOURCE_REPO }})
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.SOURCE_BRANCH }}
-          # Full history + tags so `git describe --tags` can resolve the
-          # release tag for this commit (the release mirror is tiny).
           fetch-depth: 0
           fetch-tags: true
 
@@ -79,9 +63,6 @@ jobs:
           BUILD_DATE=$(date -u +'%Y%m%d')
           BUILD_AT=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 
-          # The release mirror tags every release commit (vX.Y.Z-source.N).
-          # Carry the real application version through to image tags/labels;
-          # falls back to nothing when a commit has no exact tag.
           UPSTREAM_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
           UPSTREAM_VERSION=""
           if [ -n "$UPSTREAM_TAG" ]; then
@@ -96,17 +77,8 @@ jobs:
           echo "upstream_version=${UPSTREAM_VERSION}" >> "$GITHUB_OUTPUT"
           echo "::notice::Upstream release: ${UPSTREAM_TAG:-none} (version ${UPSTREAM_VERSION:-none})"
 
-          if [ "${{ github.event.inputs.force_build }}" = "true" ]; then
+          if [ "${{ github.event.inputs.force_build }}" = "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Force build requested"
-            exit 0
-          fi
-
-          # Manual runs always build; scheduled runs only when this commit has
-          # not been built yet (all three images carry a sha-<commit> tag).
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Manual build requested"
             exit 0
           fi
 
@@ -118,13 +90,11 @@ jobs:
               "https://ghcr.io/v2/${{ github.repository_owner }}/${image}/manifests/sha-${SHORT_SHA}" || true)
             if [ "$CODE" != "200" ]; then
               ALL_EXIST=false
-              echo "::notice::${image}:sha-${SHORT_SHA} not found (HTTP ${CODE}) — build required"
             fi
           done
 
           if [ "$ALL_EXIST" = "true" ]; then
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::All images already carry sha-${SHORT_SHA}; skipping build"
           else
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
           fi
@@ -133,7 +103,7 @@ jobs:
     needs: check-changes
     if: needs.check-changes.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -146,29 +116,16 @@ jobs:
             image: raft-web
             dockerfile: packages/web/Dockerfile
             description: Raft web client (Vite build served by nginx)
-          - name: trace-upload-worker
-            image: raft-trace-upload
-            dockerfile: packages/trace-upload-worker/Dockerfile
-            description: Raft trace upload worker
     steps:
       - name: Checkout source repository (${{ env.SOURCE_REPO }})
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.SOURCE_BRANCH }}
           fetch-depth: 1
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -182,7 +139,6 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
             ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
           tags: |
             type=raw,value=latest
@@ -192,9 +148,9 @@ jobs:
             type=raw,value=${{ needs.check-changes.outputs.upstream_tag }},enable=${{ needs.check-changes.outputs.upstream_tag != '' }}
           labels: |
             org.opencontainers.image.title=${{ matrix.image }}
-            org.opencontainers.image.description=${{ matrix.description }} — community build of botiverse/raft-source
+            org.opencontainers.image.description=${{ matrix.description }} — build of botiverse/raft-source
             org.opencontainers.image.url=https://raft.build
-            org.opencontainers.image.source=https://github.com/${{ env.SOURCE_REPO }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.check-changes.outputs.current_sha }}
             org.opencontainers.image.version=${{ needs.check-changes.outputs.upstream_tag || needs.check-changes.outputs.short_sha }}
             org.opencontainers.image.licenses=FSL-1.1-ALv2
@@ -207,10 +163,7 @@ jobs:
           push: ${{ github.event.inputs.push_image != 'false' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          # Each image consumes its own subset of these args; buildx treats the
-          # rest as unused-with-warning, which is harmless. VITE_API_URL only
-          # affects the web image (baked in at build time).
+          platforms: linux/amd64
           build-args: |
             RAFT_RELEASE_SHA=${{ needs.check-changes.outputs.current_sha }}
             RAFT_BUILD_AT=${{ needs.check-changes.outputs.build_at }}
@@ -220,48 +173,10 @@ jobs:
             SLOCK_BUILD_AT=${{ needs.check-changes.outputs.build_at }}
             SLOCK_RELEASE_BRANCH=${{ env.SOURCE_BRANCH }}
             VITE_API_URL=${{ github.event.inputs.vite_api_url || '' }}
+            VITE_APP_VERSION=${{ needs.check-changes.outputs.upstream_version }}
             VITE_COMMIT_SHA=${{ needs.check-changes.outputs.current_sha }}
             VITE_BUILD_AT=${{ needs.check-changes.outputs.build_at }}
             VITE_RELEASE_BRANCH=${{ env.SOURCE_BRANCH }}
             VITE_FRONTEND_RELEASE_ID=${{ needs.check-changes.outputs.upstream_tag }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
-
-      - name: Generate summary
-        run: |
-          {
-            echo "## Docker image built: \`${{ matrix.image }}\`"
-            echo ""
-            echo "**Upstream release:** \`${{ needs.check-changes.outputs.upstream_tag || 'unknown' }}\`"
-            echo ""
-            echo "**Source commit:** \`${{ needs.check-changes.outputs.short_sha }}\`"
-            echo ""
-            echo "**Build date:** \`${{ needs.check-changes.outputs.build_date }}\`"
-            echo ""
-            echo "**Platforms:** \`linux/amd64\`, \`linux/arm64\`"
-            echo ""
-            echo "### Docker Hub"
-            echo ""
-            echo "\`${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest\`"
-            echo ""
-            echo "### GitHub Container Registry"
-            echo ""
-            echo "\`ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  skip-notification:
-    needs: check-changes
-    if: needs.check-changes.outputs.has_changes == 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Skip notification
-        run: |
-          {
-            echo "## Build skipped"
-            echo ""
-            echo "No new upstream commits detected since the last build."
-            echo ""
-            echo "**Current release:** \`${{ needs.check-changes.outputs.upstream_tag || 'unknown' }}\`"
-            echo ""
-            echo "**Current commit:** \`${{ needs.check-changes.outputs.short_sha }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
